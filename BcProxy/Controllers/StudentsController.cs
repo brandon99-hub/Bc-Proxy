@@ -6,7 +6,7 @@ namespace BcProxy.Controllers;
 
 [ApiController]
 [Route("[controller]")]
-public class StudentsController : ControllerBase
+public class StudentsController : BcControllerBase
 {
     private readonly StudentFinancialsService _financialsService;
     private readonly ILogger<StudentsController> _logger;
@@ -16,6 +16,8 @@ public class StudentsController : ControllerBase
         _financialsService = financialsService;
         _logger = logger;
     }
+
+    protected override ILogger Logger => _logger;
 
     /// <summary>
     /// List the students that have fee lines in a grade, e.g. ?module=GRADE 9 (optionally &amp;term=TERM 1).
@@ -114,37 +116,5 @@ public class StudentsController : ControllerBase
                 ? NotFound(new { error = "Not Found", message = $"No records found for student '{studentNo}' in term '{term}'" })
                 : Ok(result);
         });
-    }
-
-    /// <summary>One place for the error handling every endpoint needs.</summary>
-    private async Task<ActionResult> Run(string what, Func<Task<ActionResult>> work)
-    {
-        try
-        {
-            _logger.LogInformation("GET {Operation}", what);
-            return await work();
-        }
-        catch (BusinessCentralException ex)
-        {
-            _logger.LogError(ex, "BC error during {Operation}", what);
-            return ex.StatusCode.HasValue
-                ? StatusCode((int)ex.StatusCode.Value, new { error = "Business Central Error", message = ex.Message })
-                : StatusCode(502, new { error = "Bad Gateway", message = "Failed to reach Business Central" });
-        }
-        catch (HttpRequestException ex)
-        {
-            _logger.LogError(ex, "HTTP error during {Operation}", what);
-            return StatusCode(502, new { error = "Bad Gateway", message = "Failed to reach Business Central" });
-        }
-        catch (TaskCanceledException)
-        {
-            _logger.LogError("Timeout during {Operation}", what);
-            return StatusCode(504, new { error = "Gateway Timeout", message = "Request to Business Central timed out" });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Unexpected error during {Operation}", what);
-            return StatusCode(500, new { error = "Internal Server Error", message = "An unexpected error occurred" });
-        }
     }
 }

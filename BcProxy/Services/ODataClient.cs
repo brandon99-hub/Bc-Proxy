@@ -38,14 +38,29 @@ public class ODataClient
     public static string And(params string?[] conditions) =>
         string.Join(" and ", conditions.Where(c => !string.IsNullOrWhiteSpace(c)));
 
-    /// <summary>Entity URL with an (encoded) $filter, or the bare entity when there is no filter.</summary>
-    public static string BuildUrl(string entity, string? filter) =>
-        string.IsNullOrWhiteSpace(filter) ? entity : $"{entity}?$filter={Uri.EscapeDataString(filter)}";
+    /// <summary>
+    /// Entity URL with an (encoded) $filter and, when given, $select; the bare entity when there is neither.
+    /// $select matters on BC pages that hold calculated fields (FlowFields such as Balance_LCY): BC works
+    /// those out for every row unless the columns are chosen.
+    /// </summary>
+    public static string BuildUrl(string entity, string? filter, IEnumerable<string>? select = null)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(filter)) parts.Add($"$filter={Uri.EscapeDataString(filter)}");
+        var columns = select?.Where(c => !string.IsNullOrWhiteSpace(c)).ToArray() ?? Array.Empty<string>();
+        if (columns.Length > 0) parts.Add($"$select={string.Join(",", columns.Select(Uri.EscapeDataString))}");
+        return parts.Count == 0 ? entity : $"{entity}?{string.Join("&", parts)}";
+    }
 
-    public async Task<List<T>> GetAllAsync<T>(string entity, string? filter, CancellationToken cancellationToken)
+    public async Task<List<T>> GetAllAsync<T>(
+        string entity,
+        string? filter,
+        CancellationToken cancellationToken,
+        IEnumerable<string>? select = null,
+        int? maxPageSize = null)
     {
         var results = new List<T>();
-        string? url = BuildUrl(entity, filter);
+        string? url = BuildUrl(entity, filter, select);
         var pages = 0;
 
         while (!string.IsNullOrEmpty(url))
@@ -56,7 +71,10 @@ public class ODataClient
                     $"Business Central returned more than {MaxPages} pages for {entity}; stopping.", null);
             }
 
-            var response = await _http.GetAsync(url, cancellationToken);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            // Ask BC for small pages so no single request has to compute thousands of rows.
+            if (maxPageSize.HasValue) request.Headers.TryAddWithoutValidation("Prefer", $"odata.maxpagesize={maxPageSize.Value}");
+            var response = await _http.SendAsync(request, cancellationToken);
             if (!response.IsSuccessStatusCode)
             {
                 var error = await response.Content.ReadAsStringAsync(cancellationToken);

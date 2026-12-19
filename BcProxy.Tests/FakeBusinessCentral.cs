@@ -8,12 +8,14 @@ public class FakeBusinessCentral : HttpMessageHandler
 {
     private readonly Func<Uri, (HttpStatusCode, string)> _route;
     public List<Uri> Requests { get; } = new();
+    public List<string> PreferHeaders { get; } = new();
 
     public FakeBusinessCentral(Func<Uri, (HttpStatusCode, string)> route) => _route = route;
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         Requests.Add(request.RequestUri!);
+        if (request.Headers.TryGetValues("Prefer", out var prefer)) PreferHeaders.AddRange(prefer);
         var (status, body) = _route(request.RequestUri!);
         return Task.FromResult(new HttpResponseMessage(status)
         {

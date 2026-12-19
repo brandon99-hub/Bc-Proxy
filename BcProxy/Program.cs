@@ -59,6 +59,23 @@ builder.Services.AddHttpClient<StandardFeesService>(client =>
     UseDefaultCredentials = true
 });
 
+// LearnersService reads the BC Active Learners Card. It can be slow, so it gets a longer timeout than the
+// other endpoints (the service itself filters, selects columns, pages and caches).
+builder.Services.AddMemoryCache();
+builder.Services.AddHttpClient<LearnersService>(client =>
+{
+    var baseUrl = builder.Configuration["BusinessCentral:BaseUrl"]
+        ?? throw new InvalidOperationException("BusinessCentral:BaseUrl is not configured in appsettings.json");
+
+    if (!baseUrl.EndsWith("/")) baseUrl += "/";
+    client.BaseAddress = new Uri(baseUrl);
+    client.Timeout = TimeSpan.FromSeconds(180);
+})
+.ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+{
+    UseDefaultCredentials = true
+});
+
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Logging.AddDebug();
