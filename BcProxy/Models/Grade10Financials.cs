@@ -1,7 +1,7 @@
 namespace BcProxy.Models;
 
 /// <summary>
-/// The clean API response returned for each Grade 10 student.
+/// The clean API response returned for each student (any grade; the name is historical).
 /// Combines data from Studentfees (billing lines) and customerbalance (balance).
 /// </summary>
 public class Grade10StudentFinancials
@@ -18,11 +18,18 @@ public class Grade10StudentFinancials
     /// <summary>Total billed this term (sum of all fee line amounts)</summary>
     public decimal TermTotalBilled { get; set; }
 
-    /// <summary>Total reversed via credit notes</summary>
-    public decimal TermTotalCredited { get; set; }
+    /// <summary>Total paid via receipts, ALL TIME (every receipt on the student's ledger, whatever its posting date).</summary>
+    public decimal TotalPaid { get; set; }
 
-    /// <summary>Total paid via receipts</summary>
+    /// <summary>Total reversed via credit notes, ALL TIME.</summary>
+    public decimal TotalCredited { get; set; }
+
+    /// <summary>Same value as TotalPaid. Kept only so older clients that read this name keep working; despite the
+    /// name it is NOT limited to the term (receipts are not tied to terms in Business Central).</summary>
     public decimal TermTotalPaid { get; set; }
+
+    /// <summary>Same value as TotalCredited (legacy name, see TermTotalPaid).</summary>
+    public decimal TermTotalCredited { get; set; }
 
     /// <summary>Individual fee lines charged this term</summary>
     public List<FeeLineItem> Fees { get; set; } = new();

@@ -30,7 +30,7 @@ builder.Services.AddSwaggerGen(c =>
     });
 });
 
-// StudentFinancialsService — queries Studentfees + customerbalance for Grade 10 financial data
+// StudentFinancialsService — queries Studentfees + customerbalance + customer ledger entries for any grade
 builder.Services.AddHttpClient<StudentFinancialsService>(client =>
 {
     var baseUrl = builder.Configuration["BusinessCentral:BaseUrl"]
@@ -64,6 +64,14 @@ builder.Logging.AddConsole();
 builder.Logging.AddDebug();
 
 var app = builder.Build();
+
+// Fail closed: outside Development the proxy must have an API key (set the "ApiKey" environment variable
+// on the service). Without this check an empty key would turn authentication off.
+if (!app.Environment.IsDevelopment() && string.IsNullOrWhiteSpace(app.Configuration["ApiKey"]))
+{
+    throw new InvalidOperationException(
+        "ApiKey is not configured. Set the ApiKey environment variable on the service before starting the proxy.");
+}
 
 if (app.Environment.IsDevelopment())
 {

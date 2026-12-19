@@ -1,14 +1,11 @@
 using BcProxy.Models;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace BcProxy.Services;
 
 public class StudentFinancialsService
 {
-    private readonly HttpClient _httpClient;
     private readonly ILogger<StudentFinancialsService> _logger;
-    private readonly JsonSerializerOptions _jsonOptions;
+    private readonly ODataClient _odata;
     private readonly string _studentfeesEntity;
     private readonly string _customerBalanceEntity;
     private readonly string _customerEntriesEntity;
@@ -18,13 +15,8 @@ public class StudentFinancialsService
         ILogger<StudentFinancialsService> logger,
         IConfiguration configuration)
     {
-        _httpClient = httpClient;
         _logger = logger;
-        _jsonOptions = new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-        };
+        _odata = new ODataClient(httpClient, logger);
 
         _studentfeesEntity = configuration["BusinessCentral:StudentfeesEntity"]
             ?? throw new InvalidOperationException("BusinessCentral:StudentfeesEntity is not configured");
@@ -34,110 +26,93 @@ public class StudentFinancialsService
             ?? throw new InvalidOperationException("BusinessCentral:CustomerEntriesEntity is not configured");
     }
 
+    // ─── Public API ─────────────────────────────────────────────────────────────
+
     /// <summary>
-    /// Returns all Grade 10 students with their fee breakdown and current balance for a given term.
+    /// Lists the students that have fee lines in a grade (BC "Module"), e.g. "GRADE 9", optionally for one term.
+    /// Used to import brand-new students into the LMS. Name and phone come from the customer balance entity.
     /// </summary>
-    public async Task<List<Grade10StudentFinancials>> GetGrade10FinancialsAsync(
+    public async Task<List<StudentListItem>> ListStudentsAsync(
+        string module, string? term = null, CancellationToken cancellationToken = default)
+    {
+        _logger.LogInformation("Listing students for module {Module} term {Term}", module, term);
+
+        var filter = ODataClient.And(
+            ODataClient.Eq("Module", module),
+            string.IsNullOrWhiteSpace(term) ? null : ODataClient.Eq("Term", term));
+        var lines = await _odata.GetAllAsync<StudentFee>(_studentfeesEntity, filter, cancellationToken);
+        var balances = await GetBalanceLookupAsync(cancellationToken);
+
+        return lines
+            .Where(l => !string.IsNullOrWhiteSpace(l.StudentNo))
+            .GroupBy(l => l.StudentNo!.Trim(), StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var first = g.First();
+                balances.TryGetValue(g.Key, out var balance);
+                return new StudentListItem
+                {
+                    StudentNo = g.Key,
+                    Name = (balance?.Name ?? string.Empty).Trim(),
+                    Phone = (balance?.PhoneNo ?? string.Empty).Trim(),
+                    Programme = first.Programme ?? string.Empty,
+                    Module = first.Module ?? module
+                };
+            })
+            .OrderBy(s => s.StudentNo, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>All students of a grade with their fee breakdown for one term.</summary>
+    public async Task<List<Grade10StudentFinancials>> GetModuleFinancialsAsync(
+        string module,
         string term,
-        string? startDate = null,
-        string? endDate = null,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Fetching Grade 10 financials for term: {Term}, dates {Start} to {End}", term, startDate, endDate);
+        _logger.LogInformation("Fetching financials for module {Module} term {Term}", module, term);
 
-        // 1. Get all Studentfees lines for GRADE 10 + the requested term
-        var feeLines = await GetGrade10FeeLines(term, cancellationToken);
-        _logger.LogDebug("Retrieved {Count} fee lines for GRADE 10 term {Term}", feeLines.Count, term);
+        var feeLines = await _odata.GetAllAsync<StudentFee>(
+            _studentfeesEntity,
+            ODataClient.And(ODataClient.Eq("Module", module), ODataClient.Eq("Term", term)),
+            cancellationToken);
 
         if (feeLines.Count == 0)
         {
-            _logger.LogWarning("No Studentfees records found for GRADE 10 term {Term}", term);
+            _logger.LogWarning("No Studentfees records found for {Module} term {Term}", module, term);
             return new List<Grade10StudentFinancials>();
         }
 
-        // 2. Get all student balances
-        var balances = await GetAllBalancesAsync(cancellationToken);
-        var balanceDict = balances
-            .Where(b => !string.IsNullOrEmpty(b.StudentNo))
-            .ToDictionary(b => b.StudentNo!, StringComparer.OrdinalIgnoreCase);
+        var balanceDict = await GetBalanceLookupAsync(cancellationToken);
 
-        // 3. Get all Customer Ledger Entries (Payments and Credit Notes)
-        var allEntries = await GetCustomerEntriesAsync(null, startDate, endDate, cancellationToken);
-
+        // Receipts and credit notes are read in full (not by date): they are not tied to a term in BC.
+        var allEntries = await GetCustomerEntriesAsync(null, cancellationToken);
         var entriesByStudent = allEntries
             .Where(e => !string.IsNullOrEmpty(e.StudentNo))
             .GroupBy(e => e.StudentNo!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
 
-        // 4. Group fee lines by student and build the response
-        var grouped = feeLines
-            .Where(f => !string.IsNullOrEmpty(f.StudentNo))
-            .GroupBy(f => f.StudentNo!, StringComparer.OrdinalIgnoreCase);
-
         var result = new List<Grade10StudentFinancials>();
-
-        foreach (var studentGroup in grouped)
+        foreach (var studentGroup in feeLines
+                     .Where(f => !string.IsNullOrEmpty(f.StudentNo))
+                     .GroupBy(f => f.StudentNo!, StringComparer.OrdinalIgnoreCase))
         {
-            var studentNo = studentGroup.Key;
-            var lines = studentGroup.ToList();
-            var firstLine = lines.First();
-
-            balanceDict.TryGetValue(studentNo, out var balance);
-            entriesByStudent.TryGetValue(studentNo, out var studentEntries);
-
-            studentEntries ??= new List<CustomerEntry>();
-
-            var studentCreditNotes = studentEntries.Where(e => e.DocumentType == "Credit Memo").ToList();
-            var studentReceipts = studentEntries.Where(e => 
-                (e.DocumentType == "Payment" || (string.IsNullOrWhiteSpace(e.DocumentType) && e.DocumentNo != null && e.DocumentNo.StartsWith("RC-", StringComparison.OrdinalIgnoreCase)))
-                && (e.Amount < 0 || e.CreditAmount > 0)
-            ).ToList();
-
-            var studentFinancials = new Grade10StudentFinancials
-            {
-                StudentNo = studentNo,
-                Name = balance?.Name ?? string.Empty,
-                Phone = balance?.PhoneNo ?? string.Empty,
-                Programme = firstLine.Programme ?? string.Empty,
-                Term = firstLine.Term ?? string.Empty,
-                CurrentBalance = balance?.BalanceLcy ?? 0,
-                Fees = lines.Select(l => new FeeLineItem
-                {
-                    FeeCode = l.FeeItem ?? string.Empty,
-                    Description = l.Description ?? string.Empty,
-                    Amount = l.Amount
-                }).ToList(),
-                CreditNotes = studentCreditNotes.Select(c => new CreditNoteLineItem
-                {
-                    No = c.DocumentNo ?? string.Empty,
-                    AppliesToDocNo = "", // Not readily available on CustomerEntries unless joined
-                    FeeItem = c.FeeItem ?? string.Empty,
-                    Amount = c.CreditAmount != 0 ? c.CreditAmount : Math.Abs(c.Amount),
-                    PostingDate = c.PostingDate ?? string.Empty
-                }).ToList(),
-                Receipts = studentReceipts.Select(r => new ReceiptLineItem
-                {
-                    No = r.DocumentNo ?? string.Empty,
-                    ExternalNo = r.ExternalDocumentNo ?? string.Empty,
-                    Description = r.Description ?? string.Empty,
-                    Amount = r.CreditAmount != 0 ? r.CreditAmount : Math.Abs(r.Amount),
-                    PostingDate = r.PostingDate ?? string.Empty
-                }).ToList()
-            };
-
-            studentFinancials.TermTotalBilled = studentFinancials.Fees.Sum(f => f.Amount);
-            studentFinancials.TermTotalCredited = studentFinancials.CreditNotes.Sum(c => c.Amount);
-            studentFinancials.TermTotalPaid = studentFinancials.Receipts.Sum(r => r.Amount);
-            
-            result.Add(studentFinancials);
+            balanceDict.TryGetValue(studentGroup.Key, out var balance);
+            entriesByStudent.TryGetValue(studentGroup.Key, out var entries);
+            result.Add(Build(studentGroup.Key, term, balance, studentGroup.ToList(), entries ?? new List<CustomerEntry>()));
         }
 
-        _logger.LogInformation("Returning financials for {Count} Grade 10 students", result.Count);
-        return result.OrderBy(s => s.StudentNo).ToList();
+        _logger.LogInformation("Returning financials for {Count} students", result.Count);
+        return result.OrderBy(s => s.StudentNo, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
+    /// <summary>Kept for the old /students/grade10 route.</summary>
+    public Task<List<Grade10StudentFinancials>> GetGrade10FinancialsAsync(
+        string term, string? startDate = null, string? endDate = null, CancellationToken cancellationToken = default)
+        => GetModuleFinancialsAsync("GRADE 10", term, cancellationToken);
+
     /// <summary>
-    /// Returns financials for a single student by their student number.
+    /// Financials for one student: this term's fee lines, the current balance, and EVERY receipt and credit
+    /// note on the student's ledger. startDate/endDate are accepted for backwards compatibility and ignored.
     /// </summary>
     public async Task<Grade10StudentFinancials?> GetStudentFinancialsAsync(
         string studentNo,
@@ -148,62 +123,60 @@ public class StudentFinancialsService
     {
         _logger.LogInformation("Fetching financials for student {StudentNo} term {Term}", studentNo, term);
 
-        // 1. Get fee lines for this specific student and term
-        var filter = $"$filter=Student_No eq '{studentNo}' and Term eq '{term}'";
-        var response = await _httpClient.GetAsync($"{_studentfeesEntity}?{filter}", cancellationToken);
-        await EnsureSuccessAsync(response);
-
-        var content = await response.Content.ReadAsStringAsync(cancellationToken);
-        var odataResult = JsonSerializer.Deserialize<ODataResponse<StudentFee>>(content, _jsonOptions);
-        var feeLines = odataResult?.Value ?? new List<StudentFee>();
+        var feeLines = await _odata.GetAllAsync<StudentFee>(
+            _studentfeesEntity,
+            ODataClient.And(ODataClient.Eq("Student_No", studentNo), ODataClient.Eq("Term", term)),
+            cancellationToken);
 
         if (feeLines.Count == 0)
         {
-            _logger.LogWarning("No fee records found for student {StudentNo} term {Term}, but checking balance and receipts anyway", studentNo, term);
+            _logger.LogWarning("No fee records for student {StudentNo} term {Term}; still returning balance and receipts", studentNo, term);
         }
 
-        // 2. Get this student's balance
-        var balanceResponse = await _httpClient.GetAsync(
-            $"{_customerBalanceEntity}?$filter=No eq '{studentNo}'", cancellationToken);
-        await EnsureSuccessAsync(balanceResponse);
+        var balance = (await _odata.GetAllAsync<CustomerBalance>(
+            _customerBalanceEntity, ODataClient.Eq("No", studentNo), cancellationToken)).FirstOrDefault();
 
-        var balanceContent = await balanceResponse.Content.ReadAsStringAsync(cancellationToken);
-        var balanceResult = JsonSerializer.Deserialize<ODataResponse<CustomerBalance>>(balanceContent, _jsonOptions);
-        var balance = balanceResult?.Value?.FirstOrDefault();
+        var entries = await GetCustomerEntriesAsync(studentNo, cancellationToken);
 
-        // 3. Get Credit Notes and Receipts for this student
-        var studentEntries = await GetCustomerEntriesAsync(studentNo, startDate, endDate, cancellationToken);
-        var studentCreditNotes = studentEntries.Where(e => e.DocumentType == "Credit Memo").ToList();
-        var studentReceipts = studentEntries.Where(e => 
-            (e.DocumentType == "Payment" || (string.IsNullOrWhiteSpace(e.DocumentType) && e.DocumentNo != null && e.DocumentNo.StartsWith("RC-", StringComparison.OrdinalIgnoreCase)))
-            && (e.Amount < 0 || e.CreditAmount > 0)
-        ).ToList();
+        return Build(studentNo, term, balance, feeLines, entries);
+    }
 
-        var firstLine = feeLines.FirstOrDefault();
+    // ─── Helpers ────────────────────────────────────────────────────────────────
 
+    internal static Grade10StudentFinancials Build(
+        string studentNo, string term, CustomerBalance? balance, List<StudentFee> lines, List<CustomerEntry> entries)
+    {
+        var creditNotes = entries.Where(e => e.DocumentType == "Credit Memo").ToList();
+        var receipts = entries.Where(e =>
+            (e.DocumentType == "Payment" ||
+             (string.IsNullOrWhiteSpace(e.DocumentType) && e.DocumentNo != null &&
+              e.DocumentNo.StartsWith("RC-", StringComparison.OrdinalIgnoreCase)))
+            && (e.Amount < 0 || e.CreditAmount > 0)).ToList();
+
+        var first = lines.FirstOrDefault();
         var financials = new Grade10StudentFinancials
         {
             StudentNo = studentNo,
             Name = balance?.Name ?? string.Empty,
             Phone = balance?.PhoneNo ?? string.Empty,
-            Programme = firstLine?.Programme ?? string.Empty,
-            Term = term,
+            Programme = first?.Programme ?? string.Empty,
+            Term = first?.Term ?? term,
             CurrentBalance = balance?.BalanceLcy ?? 0,
-            Fees = feeLines.Select(l => new FeeLineItem
+            Fees = lines.Select(l => new FeeLineItem
             {
                 FeeCode = l.FeeItem ?? string.Empty,
                 Description = l.Description ?? string.Empty,
                 Amount = l.Amount
             }).ToList(),
-            CreditNotes = studentCreditNotes.Select(c => new CreditNoteLineItem
+            CreditNotes = creditNotes.Select(c => new CreditNoteLineItem
             {
                 No = c.DocumentNo ?? string.Empty,
-                AppliesToDocNo = "", // Not explicitly on ledger
+                AppliesToDocNo = "", // not available on customer ledger entries
                 FeeItem = c.FeeItem ?? string.Empty,
                 Amount = c.CreditAmount != 0 ? c.CreditAmount : Math.Abs(c.Amount),
                 PostingDate = c.PostingDate ?? string.Empty
             }).ToList(),
-            Receipts = studentReceipts.Select(r => new ReceiptLineItem
+            Receipts = receipts.Select(r => new ReceiptLineItem
             {
                 No = r.DocumentNo ?? string.Empty,
                 ExternalNo = r.ExternalDocumentNo ?? string.Empty,
@@ -214,72 +187,28 @@ public class StudentFinancialsService
         };
 
         financials.TermTotalBilled = financials.Fees.Sum(f => f.Amount);
-        financials.TermTotalCredited = financials.CreditNotes.Sum(c => c.Amount);
-        financials.TermTotalPaid = financials.Receipts.Sum(r => r.Amount);
-        
+        financials.TotalCredited = financials.CreditNotes.Sum(c => c.Amount);
+        financials.TotalPaid = financials.Receipts.Sum(r => r.Amount);
+        financials.TermTotalCredited = financials.TotalCredited;
+        financials.TermTotalPaid = financials.TotalPaid;
         return financials;
     }
 
-    // ─── Private Helpers ────────────────────────────────────────────────────────
-
-    private async Task<List<StudentFee>> GetGrade10FeeLines(string term, CancellationToken cancellationToken)
+    private async Task<Dictionary<string, CustomerBalance>> GetBalanceLookupAsync(CancellationToken cancellationToken)
     {
-        var filter = $"$filter=Module eq 'GRADE 10' and Term eq '{term}'";
-        var response = await _httpClient.GetAsync($"{_studentfeesEntity}?{filter}", cancellationToken);
-        await EnsureSuccessAsync(response);
-
-        var content = await response.Content.ReadAsStringAsync(cancellationToken);
-        var odataResult = JsonSerializer.Deserialize<ODataResponse<StudentFee>>(content, _jsonOptions);
-        return odataResult?.Value ?? new List<StudentFee>();
+        var balances = await _odata.GetAllAsync<CustomerBalance>(_customerBalanceEntity, null, cancellationToken);
+        return balances
+            .Where(b => !string.IsNullOrEmpty(b.StudentNo))
+            .GroupBy(b => b.StudentNo!, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
     }
 
-    private async Task<List<CustomerBalance>> GetAllBalancesAsync(CancellationToken cancellationToken)
+    /// <summary>Every non-reversed ledger entry (optionally for one student). No date filter, on purpose.</summary>
+    private Task<List<CustomerEntry>> GetCustomerEntriesAsync(string? studentNo, CancellationToken cancellationToken)
     {
-        var response = await _httpClient.GetAsync(_customerBalanceEntity, cancellationToken);
-        await EnsureSuccessAsync(response);
-
-        var content = await response.Content.ReadAsStringAsync(cancellationToken);
-        var odataResult = JsonSerializer.Deserialize<ODataResponse<CustomerBalance>>(content, _jsonOptions);
-        return odataResult?.Value ?? new List<CustomerBalance>();
-    }
-
-    private async Task<List<CustomerEntry>> GetCustomerEntriesAsync(string? studentNo, string? startDate, string? endDate, CancellationToken cancellationToken)
-    {
-        var filterConditions = new List<string>();
-        if (!string.IsNullOrEmpty(studentNo)) filterConditions.Add($"Student_No eq '{studentNo}'");
-        if (!string.IsNullOrEmpty(startDate)) filterConditions.Add($"Posting_Date ge {startDate}");
-        if (!string.IsNullOrEmpty(endDate)) filterConditions.Add($"Posting_Date le {endDate}");
-        
-        filterConditions.Add("Reversed eq false");
-
-        var query = filterConditions.Count > 0 ? $"?$filter={string.Join(" and ", filterConditions)}" : "";
-        var response = await _httpClient.GetAsync($"{_customerEntriesEntity}{query}", cancellationToken);
-        await EnsureSuccessAsync(response);
-
-        var content = await response.Content.ReadAsStringAsync(cancellationToken);
-        var odataResult = JsonSerializer.Deserialize<ODataResponse<CustomerEntry>>(content, _jsonOptions);
-        return odataResult?.Value ?? new List<CustomerEntry>();
-    }
-
-    private async Task EnsureSuccessAsync(HttpResponseMessage response)
-    {
-        if (!response.IsSuccessStatusCode)
-        {
-            var errorContent = await response.Content.ReadAsStringAsync();
-            _logger.LogError("Business Central returned {StatusCode}: {Error}", response.StatusCode, errorContent);
-
-            throw new BusinessCentralException(
-                $"Business Central API returned {response.StatusCode}: {errorContent}",
-                response.StatusCode);
-        }
-    }
-
-    private class ODataResponse<T>
-    {
-        [JsonPropertyName("@odata.context")]
-        public string? ODataContext { get; set; }
-
-        [JsonPropertyName("value")]
-        public List<T>? Value { get; set; }
+        var filter = ODataClient.And(
+            string.IsNullOrEmpty(studentNo) ? null : ODataClient.Eq("Student_No", studentNo),
+            "Reversed eq false");
+        return _odata.GetAllAsync<CustomerEntry>(_customerEntriesEntity, filter, cancellationToken);
     }
 }

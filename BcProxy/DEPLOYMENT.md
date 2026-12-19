@@ -124,17 +124,22 @@ curl http://localhost:5000/items
 
 ### API Key Authentication
 
-The API uses API key authentication to protect endpoints. Configure it in `appsettings.json`:
+The API uses API key authentication. **The key is never stored in `appsettings.json` or in git.** Give it to the
+service as an environment variable named `ApiKey`. With NSSM (run in an elevated PowerShell on the server):
 
-```json
-{
-  "ApiKey": "your-secret-api-key-here"
-}
+```powershell
+$nssm = "C:\nssm\nssm-2.24\win64\nssm.exe"
+# NOTE: `nssm set ... AppEnvironmentExtra` REPLACES the whole list, so keep any entries you already have.
+& $nssm get BcProxyService AppEnvironmentExtra
+& $nssm set BcProxyService AppEnvironmentExtra "ApiKey=<the new key>"
+Restart-Service BcProxyService
 ```
 
-**Important:** 
-- If `ApiKey` is empty or not set, authentication is **disabled** (development mode)
-- If `ApiKey` is set, all requests must include the header: `X-API-Key: your-secret-api-key-here`
+**Important:**
+- Outside Development the proxy **refuses to start** if `ApiKey` is empty. It cannot run open by accident.
+- In Development (`ASPNETCORE_ENVIRONMENT=Development`) an empty `ApiKey` disables authentication, for local work only.
+- Every request must include the header `X-API-Key: <the key>`; a wrong or missing key gets `401`.
+- The same key goes into the LMS as the `FINANCE_API_KEY` environment variable.
 
 ### Using the API with Authentication
 
@@ -162,12 +167,8 @@ To allow external access (not just localhost):
    New-NetFirewallRule -DisplayName "BcProxy API" -Direction Inbound -LocalPort 5000 -Protocol TCP -Action Allow
    ```
 
-3. **Set API Key** in `appsettings.json` (REQUIRED before exposing):
-   ```json
-   {
-     "ApiKey": "your-strong-secret-key-here"
-   }
-   ```
+3. **Set the API key** as the `ApiKey` environment variable on the service (REQUIRED, the proxy will not start without it;
+   see "API Key Authentication" above).
 
 4. **Share the URL:**
    - Internal network: `http://YOUR-SERVER-IP:5000/items`
